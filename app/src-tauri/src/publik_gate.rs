@@ -206,6 +206,18 @@ fn migrate_legacy_secret() {
     let _ = fs::remove_file(crate::home_dir().join("publik-status.json"));
 }
 
+/// The window before publik has answered. A server that does not answer takes about 20 s, and
+/// until then there was no window at all. The page counts the seconds (gate.ts).
+fn show_connecting(app: &AppHandle) {
+    if std::env::var_os("PUBLIK_SELF_TEST").is_some() {
+        return;
+    }
+    *app.state::<GateState>().screen.lock().unwrap() = Some(json!({
+        "id": "connecting", "title": "publikclip", "body": "Connecting to publikhq.com…", "note": null, "buttons": [],
+    }));
+    ensure_gate_window(app, "publikclip");
+}
+
 /// Called from the Tauri setup hook, before any window exists. The gate runs on its
 /// own thread (it blocks until the person is signed in); then the main window opens
 /// and the gate window closes, in that order, because Tauri exits with its last window.
@@ -213,6 +225,7 @@ pub fn start(app: &AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         migrate_legacy_secret();
+        show_connecting(&handle);
         let mut ui = TauriGateUi { app: handle.clone() };
         let (_key, wallet, _choice) = publik::ensure_signed_in(&mut ui);
         *handle.state::<GateState>().wallet.lock().unwrap() = Some(wallet);

@@ -312,3 +312,11 @@ export interface SyncSummary {
   tombstoned?: number
   fit?: { applied: boolean; version?: number; reason?: string }
 }
+
+/** What one step of a run last said. `since`: when it first said this. */
+export interface StageProgress {
+  /** 0..1, or -1 when how far it is is not known */
+  fraction: number
+  message: string
+  since: number
+}

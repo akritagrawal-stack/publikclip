@@ -6,7 +6,6 @@
 // 2026-09-28). It stays as it is next to the updater: a link to the release
 // page, no download. Offline or rate-limited, it says nothing: a missing
 // notice is never an error.
-use std::process::Stdio;
 
 use serde_json::{json, Value};
 
@@ -50,13 +49,9 @@ pub(crate) fn notice_from(current: &str, release: &Value) -> Value {
 /// One GET through the system curl (no key, no body). The status code arrives on the trailing line.
 fn curl_get(url: &str, timeout_secs: u32) -> Result<(u16, Value), String> {
     let timeout = timeout_secs.to_string();
-    let out = crate::quiet_command("curl")
-        .args(["-sS", "-m", &timeout, url, "-H", "accept: application/json", "-w", "\n%{http_code}"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("curl: {e}"))?;
+    let mut curl = crate::quiet_command("curl");
+    curl.args(["-sS", "-m", &timeout, url, "-H", "accept: application/json", "-w", "\n%{http_code}"]);
+    let out = crate::call_output(curl, "").map_err(|e| format!("curl: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let (payload, code) = text.rsplit_once('\n').unwrap_or(("", &text));
     match code.trim().parse::<u16>().unwrap_or(0) {

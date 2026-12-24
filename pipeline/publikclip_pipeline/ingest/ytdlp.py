@@ -41,11 +41,22 @@ class YtDlpError(Exception):
 class ConnectionStopped(YtDlpError):
     """The network is the story: a newer yt-dlp would not help, Try again does."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            "The connection stopped: nothing more arrived. Check your internet connection, "
-            "then press Try again. What already arrived is kept."
-        )
+    def __init__(self, said: str = "") -> None:
+        if _NO_SERVER_RE.search(said):  # offline, or an address typed wrong
+            super().__init__(
+                "The connection stopped: no server was found at that address. Check that the address "
+                "is typed right and that this computer is online, then press Try again."
+            )
+        else:
+            super().__init__(
+                "The connection stopped: nothing more arrived. Check your internet connection, "
+                "then press Try again. What already arrived is kept."
+            )
+
+
+_NO_SERVER_RE = re.compile(r"Failed to resolve|getaddrinfo|name resolution|nodename nor servname", re.IGNORECASE)
+# What a person can link to directly (app/src/files.ts takes the same files).
+_VIDEO_FILE_EXTS = {"mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "mts", "m2ts", "wmv", "flv"}
 
 
 def _binary_name() -> str:
@@ -237,7 +248,7 @@ def _run(bin_path: Path, args: list[str], on_line: Callable[[str, _Silence], Non
         stderr = "".join(stderr_parts)[-65536:]
         msg = _clean_error(stderr) or f"yt-dlp exited with code {code}"
         if "HTTP Error" not in msg and (silence.failing or _NO_CONNECTION_RE.search(msg)):
-            raise ConnectionStopped()
+            raise ConnectionStopped(msg)
         raise YtDlpError(msg)
     return "".join(stdout_parts)
 
@@ -312,7 +323,9 @@ def fetch_meta(url: str, progress: ProgressFn) -> UrlMeta:
     data = json.loads(next(line for line in reversed(out.splitlines()) if line.startswith("{")))
     if data.get("_type") == "playlist":
         data = _pick_playlist_entry(data)
-    if not data.get("duration") or data["duration"] <= 0:
+    # A link straight to a video file has no length until the file is here.
+    direct_video = bool(data.get("direct")) and str(data.get("ext", "")).lower() in _VIDEO_FILE_EXTS
+    if not direct_video and (not data.get("duration") or data["duration"] <= 0):
         raise YtDlpError("This URL does not point to a downloadable video.")
     heatmap = data.get("heatmap")
     if isinstance(heatmap, list) and heatmap:
@@ -330,7 +343,7 @@ def fetch_meta(url: str, progress: ProgressFn) -> UrlMeta:
     return UrlMeta(
         id=str(data.get("id", "video")),
         title=str(data.get("title", "Imported video")),
-        duration_sec=float(data["duration"]),
+        duration_sec=float(data.get("duration") or 0),
         webpage_url=str(data.get("webpage_url") or data.get("url") or url),
         heatmap=heatmap,
         raw=data,

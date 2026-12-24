@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
+import threading
 
 from . import config
 from .jobs import queue
@@ -84,6 +87,55 @@ def _uv_binary() -> str:
     return shutil.which("uv") or "uv"
 
 
+# uv, not on a terminal, names each large download with its size, and again when it has arrived.
+_ANNOUNCED_RE = re.compile(r"^\s*Downloading (\S+) \(([\d.]+)(KiB|MiB|GiB)\)")
+_ARRIVED_RE = re.compile(r"^\s*Downloaded (\S+)")
+_MB = {"KiB": 1024 / 1e6, "MiB": 1024**2 / 1e6, "GiB": 1024**3 / 1e6}
+_SETUP = "Installing libraries (first run only)"
+
+
+class _SyncProgress:
+    """How much of how much, from what `uv sync` prints (rule WAIT-5)."""
+
+    def __init__(self) -> None:
+        self.sizes: dict[str, float] = {}
+        self.arrived: set[str] = set()
+        self.shown = 0.0  # the bar never moves back when uv names one more download
+
+    def read(self, line: str) -> tuple[float, str] | None:
+        if found := _ANNOUNCED_RE.match(line):
+            self.sizes[found[1]] = float(found[2]) * _MB[found[3]]
+        elif (found := _ARRIVED_RE.match(line)) and found[1] in self.sizes:
+            self.arrived.add(found[1])
+        elif line.startswith("Prepared "):
+            return -1, f"{_SETUP}: putting them in place…"
+        else:
+            return None
+        total = sum(self.sizes.values())
+        done = sum(self.sizes[name] for name in self.arrived)
+        self.shown = max(self.shown, done / total if total else 0.0)
+        coming = [name for name in self.sizes if name not in self.arrived]
+        now = f", now {max(coming, key=self.sizes.get)}" if coming else ""
+        return self.shown, f"{_SETUP}: {done:,.0f} of {total:,.0f} MB downloaded{now}"
+
+
+def _report_sync(log, done: threading.Event, emit) -> None:
+    """Follow the file `uv sync` writes to, until it has ended."""
+    progress = _SyncProgress()
+    with open(log, encoding="utf-8", errors="replace") as fh:
+        part = ""
+        while True:
+            ended = done.wait(0.5)
+            for piece in iter(fh.readline, ""):
+                part += piece
+                if part.endswith("\n"):
+                    if update := progress.read(part):
+                        emit("env", *update)
+                    part = ""
+            if ended:
+                return
+
+
 def _ensure_group_deps(
     group: str, marker_name: str, exact: bool, emit, message: str
 ) -> tuple[bool, str | None]:
@@ -119,13 +171,24 @@ def _ensure_group_deps(
         rows = list(csv.reader(record.read_text(encoding="utf-8").splitlines())) if record.exists() else []
         if not (rows and all((info.parent / row[0]).exists() for row in rows)):
             args += ["--reinstall-package", info.stem.rpartition("-")[0]]
+    log = config.home_dir() / f".sync-{group}.log"
+    done = threading.Event()
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=3600)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w", encoding="utf-8") as out:
+            reader = threading.Thread(target=_report_sync, args=(log, done, emit), daemon=True)
+            reader.start()
+            try:
+                proc = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=out, text=True, timeout=3600)
+            finally:
+                done.set()
+                reader.join(timeout=5)
     except Exception as err:  # noqa: BLE001 — surface, don't crash silently
         return False, f"could not start {label}: {err}"
 
     if proc.returncode != 0:
-        tail = "\n".join((proc.stderr or proc.stdout or "").strip().splitlines()[-12:])
+        said = log.read_text(encoding="utf-8", errors="replace") or proc.stderr or ""
+        tail = "\n".join(said.strip().splitlines()[-12:])
         return False, tail or f"{label} exited {proc.returncode}"
 
     try:
@@ -229,9 +292,23 @@ def _net_ready(args: argparse.Namespace) -> bool:
     return True, None
 
 
+# "youtube.com/watch?v=x", "youtu.be/x", "www.example.com": a host name with a path, or with www.
+_BARE_ADDRESS_RE = re.compile(
+    r"(www\.([a-z0-9-]+\.)+[a-z]{2,24}(:\d+)?(/\S*)?|([a-z0-9-]+\.)+[a-z]{2,24}(:\d+)?/\S*)", re.IGNORECASE
+)
+
+
+def _source_of(typed: str) -> tuple[str, str]:
+    """("url" | "file", source) for what a person typed, pasted or chose (rule INPUT-1)."""
+    if typed.lower().startswith(("http://", "https://")):
+        return "url", typed
+    if _BARE_ADDRESS_RE.fullmatch(typed) and not os.path.exists(os.path.expanduser(typed)):
+        return "url", "https://" + typed
+    return "file", typed
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    source = args.source
-    source_type = "url" if source.startswith(("http://", "https://")) else "file"
+    source_type, source = _source_of(args.source)
     settings = config.Settings()
     if args.llm:
         settings.llm_mode = args.llm

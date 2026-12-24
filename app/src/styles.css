@@ -272,11 +272,14 @@ body {
   font-size: 13px;
 }
 .rail-job:hover { background: var(--panel-2); }
+/* The name on at most two lines; what happened to the session is never cut off. */
 .rail-job-title {
   flex: 1;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 .rail-job-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 /* Always visible: what the job did and what a click does (it was hover-only; blind test). */
@@ -284,9 +287,7 @@ body {
   font-family: var(--mono);
   font-size: 10px;
   color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
 }
 .rail-job:hover .rail-job-hint { color: var(--amber); }
 

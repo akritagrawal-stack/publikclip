@@ -146,6 +146,7 @@ def write_job_meta(job: "Job", status: str, error: str | None = None) -> None:
             {
                 "source_type": job.source_type,
                 "source": job.source,
+                "title": job.title,
                 "status": status,
                 "error": error,
                 "updated_at": time.time(),
@@ -337,7 +338,7 @@ def run_stages(job: Job, stages: Iterable[Stage], progress: ProgressFn) -> dict[
             progress(stage.name, 1.0, "cached")
             continue
         mark_stage(job.id, stage.name, "running", stage.schema_version)
-        progress(stage.name, -1.0, "starting")
+        progress(stage.name, -1.0, "Loading the libraries and models for this step…")
         # An earlier stage may have imported speechbrain (TRANSCRIBE does,
         # through whisperx). Guard its lazy modules before this stage's code
         # walks sys.modules (compat.py: the Windows SPEAKERS ImportError).

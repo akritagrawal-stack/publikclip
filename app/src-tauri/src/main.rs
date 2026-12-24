@@ -4,7 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +87,45 @@ pub(crate) fn quiet_command(program: &str) -> Command {
     // every library it drives (yt-dlp titles, whisperX output) on UTF-8 too.
     cmd.env("PYTHONUTF8", "1");
     cmd
+}
+
+/// The short calls out that are running now (curl), and whether the app is closing.
+static CALLS: Mutex<(bool, Vec<u32>)> = Mutex::new((false, Vec::new()));
+
+/// Run a short program to its end with `input` on its stdin, on the list end_calls() ends, so that
+/// none of them outlives the app (rule END-1).
+pub(crate) fn call_output(mut command: Command, input: &str) -> std::io::Result<std::process::Output> {
+    let mut child = {
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if calls.0 {
+            return Err(std::io::Error::other("publikclip is closing"));
+        }
+        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        calls.1.push(child.id());
+        child
+    };
+    let pid = child.id();
+    let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output();
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).1.retain(|p| *p != pid);
+    written.and(out)
+}
+
+/// The app is closing: end every running call and start no new one.
+fn end_calls() {
+    let pids = {
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        calls.0 = true;
+        std::mem::take(&mut calls.1)
+    };
+    for pid in pids {
+        let pid = pid.to_string();
+        let _ = if cfg!(windows) {
+            quiet_command("taskkill").args(["/PID", &pid, "/T", "/F"]).output()
+        } else {
+            quiet_command("/bin/kill").args(["-KILL", &pid]).output()
+        };
+    }
 }
 
 fn read_json(path: &std::path::Path) -> Value {
@@ -549,11 +588,12 @@ fn list_job_dirs() -> Result<Vec<Value>, String> {
             let ingest = read_text_lossy(&dir.join("ingest.json"))
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
-            let title = ingest["data"]["title"].as_str().map(String::from);
             // job.json (0.2.12+): the source as given and the last status the pipeline wrote.
             let meta = read_text_lossy(&dir.join("job.json"))
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
+            // A link's title is in job.json as soon as it is known, also when the download failed.
+            let title = ingest["data"]["title"].as_str().or(meta["title"].as_str()).map(String::from);
             let source = meta["source"].as_str().or(ingest["data"]["media_path"].as_str()).map(String::from);
             let started_at = job_started_at(&id);
             out.push(json!({
@@ -606,10 +646,9 @@ fn mark_onboarded() -> Result<(), String> {
 
 #[tauri::command]
 async fn check_ollama() -> Result<Value, String> {
-    let out = quiet_command("curl")
-        .args(["-s", "-m", "3", "http://localhost:11434/api/tags"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut curl = quiet_command("curl");
+    curl.args(["-s", "-m", "3", "http://localhost:11434/api/tags"]);
+    let out = call_output(curl, "").map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Ok(json!({"running": false, "models": []}));
     }
@@ -996,6 +1035,7 @@ fn main() {
             // However the app ends, the work it started ends with it. (The Windows installer of an
             // update ends the app with no Exit event: updates.rs stops the work before it.)
             tauri::RunEvent::Exit => {
+                end_calls();
                 let _ = stop_pipelines(|_| true);
             }
             _ => {}

@@ -9,8 +9,10 @@ Artifacts produced in the job dir:
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
+from ..jobs import queue as jobs_queue
 from ..jobs.queue import Stage, StageContext, StageError
 from ..render import ffmpeg_bin
 from . import normalize, ytdlp
@@ -23,6 +25,22 @@ def _sample_hash(path: Path) -> str:
     with open(path, "rb") as fh:
         h.update(fh.read(1024 * 1024))
     return h.hexdigest()[:16]
+
+
+def _unreadable(job, media_path: Path, err: Exception) -> StageError:
+    """What is wrong with the video, when ffmpeg cannot read it (rule INPUT-2). A full disk or a
+    full memory is not the video's fault: that error stays as it is."""
+    said = str(err)
+    if re.search(r"No space left|Cannot allocate|not enough (space|memory)", said, re.IGNORECASE):
+        return StageError(said)
+    name = "the video at that address" if job.source_type == "url" else Path(job.source).name
+    if job.source_type == "url":
+        media_path.unlink(missing_ok=True)  # publikclip's own download: Try again fetches it anew
+    if "No video stream" in said:
+        return StageError(f"This video file cannot be read: {name} has no picture in it.")
+    # ffmpeg's own last line, without the path in front of it.
+    detail = said.strip().splitlines()[-1].replace(f"{media_path}: ", "")[-200:]
+    return StageError(f"This video file cannot be read: {name} is damaged, incomplete or not a video. (ffmpeg: {detail})")
 
 
 class IngestStage(Stage):
@@ -64,6 +82,8 @@ class IngestStage(Stage):
             media_path = ctx.job_dir / "media.mp4"
             try:
                 meta = ytdlp.fetch_meta(job.source, prog)
+                # The session has its name before the download, which can stop.
+                jobs_queue.set_job_status(job.id, "running", title=meta.title)
                 if not media_path.exists():
                     ytdlp.download(job.source, media_path, prog)
             except ytdlp.YtDlpError as err:
@@ -80,7 +100,7 @@ class IngestStage(Stage):
         try:
             info = normalize.probe(media_path)
         except normalize.FfmpegError as err:
-            raise StageError(str(err)) from err
+            raise _unreadable(job, media_path, err) from err
         if not info.has_audio:
             raise StageError(
                 "This video has no audio track. publikclip needs speech to find moments."
@@ -103,8 +123,6 @@ class IngestStage(Stage):
                 normalize.extract_analysis_audio(media_path, audio_path)
         except normalize.FfmpegError as err:
             raise StageError(str(err)) from err
-
-        from ..jobs import queue as jobs_queue
 
         jobs_queue.set_job_status(job.id, "running", title=title)
 
