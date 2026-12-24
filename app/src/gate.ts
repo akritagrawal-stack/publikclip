@@ -17,7 +17,21 @@ const bodyEl = document.getElementById('body')!
 const noteEl = document.getElementById('note')!
 const buttonsEl = document.getElementById('buttons')!
 
+// While publik is asked: how long it has been. A server that does not answer takes about 20 s.
+let waiting: number | undefined
+
+function connecting() {
+  render({ id: 'connecting', title: 'publikclip', body: 'Connecting to publikhq.com…', note: null, buttons: [] })
+}
+
 function render(screen: GateScreen) {
+  window.clearInterval(waiting)
+  if (screen.id === 'connecting') {
+    const since = Date.now()
+    waiting = window.setInterval(() => {
+      noteEl.textContent = `${Math.floor((Date.now() - since) / 1000)} s. When the server does not answer, this takes about 20 s.`
+    }, 1000)
+  }
   document.title = screen.title
   titleEl.textContent = screen.title
   bodyEl.textContent = screen.body
@@ -30,6 +44,7 @@ function render(screen: GateScreen) {
     if (i > 0) el.className = 'secondary'
     el.addEventListener('click', () => {
       for (const b of buttonsEl.querySelectorAll('button')) b.disabled = true
+      if (button.id === 'retry') connecting()
       invoke('publik_gate_press', { id: button.id }).catch(() => {
         for (const b of buttonsEl.querySelectorAll('button')) b.disabled = false
       })
@@ -38,6 +53,7 @@ function render(screen: GateScreen) {
   })
 }
 
+connecting()
 listen<GateScreen>('publik-gate-screen', (event) => render(event.payload)).catch(() => {})
 invoke<GateScreen | null>('publik_gate_ready')
   .then((screen) => screen && render(screen))

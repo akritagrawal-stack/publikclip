@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const APP_SLUG: &str = "publikclip";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,10 +82,9 @@ pub fn resolve_provider(user_key: Option<(String, String)>) -> Provider {
 /// One curl call; `stdin` carries the body or a config with the key. Err: publik is not reachable.
 /// publikclip: through quiet_command, so no console window flashes on Windows.
 fn curl(args: &[&str], stdin: &str) -> Result<(u16, Value), String> {
-    let mut child = crate::quiet_command("curl").args(["-sS", "-w", "\n%{http_code}"]).args(args)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("curl: {e}"))?;
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).map_err(|e| e.to_string())?;
-    let out = String::from_utf8_lossy(&child.wait_with_output().map_err(|e| e.to_string())?.stdout).to_string();
+    let mut call = crate::quiet_command("curl");
+    call.args(["-sS", "-w", "\n%{http_code}"]).args(args);
+    let out = String::from_utf8_lossy(&crate::call_output(call, stdin).map_err(|e| format!("curl: {e}"))?.stdout).to_string();
     let (payload, code) = out.rsplit_once('\n').unwrap_or(("", &out));
     match code.trim().parse::<u16>().unwrap_or(0) {
         0 => Err("publik is not reachable. Check your connection.".into()),
@@ -175,7 +174,13 @@ pub fn gate_screen(id: &'static str, w: Option<&Value>, note: Option<&'static st
 fn claimed(w: &Value) -> bool { w["claim_state"] == "claimed" }
 pub fn has_plan(w: &Value) -> bool { w["plan"]["kind"].as_str().unwrap_or("none") != "none" || w["balance_micros"].as_i64().unwrap_or(0) > 0 }
 
-/// Show a screen; with `until`, poll GET /wallet every 3 s for at most 10 minutes. "done": the poll saw it; "timeout": it did not.
+/// How long until GET /wallet is asked again, by how long nobody has signed in (rule SIGNIN-1):
+/// quick right after the browser was opened, rare in a window that was left open.
+fn poll_pause(waited: Duration) -> Duration {
+    Duration::from_secs(match waited.as_secs() { 0..=59 => 3, 60..=299 => 10, _ => 30 })
+}
+
+/// Show a screen; with `until`, poll GET /wallet (see poll_pause) for at most 10 minutes. "done": the poll saw it; "timeout": it did not.
 fn ask(ui: &mut dyn GateUi, screen: &Screen, key: &str, until: Option<fn(&Value) -> bool>) -> &'static str {
     let done = Arc::new(AtomicBool::new(false));
     let polled: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
@@ -183,9 +188,11 @@ fn ask(ui: &mut dyn GateUi, screen: &Screen, key: &str, until: Option<fn(&Value)
         let (done, polled, key) = (done.clone(), polled.clone(), key.to_string());
         std::thread::spawn(move || {
             let mut result = "timeout";
-            'poll: for _ in 0..200 { // 200 x 3 s = 10 minutes
-                for _ in 0..30 { std::thread::sleep(Duration::from_millis(100)); if done.load(Ordering::SeqCst) { return; } }
-                if let Ok((_, Some(w), _)) = read_wallet(&key) { if until(&w) { result = "done"; break 'poll; } }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(600) {
+                let (asked, pause) = (Instant::now(), poll_pause(start.elapsed()));
+                while asked.elapsed() < pause { std::thread::sleep(Duration::from_millis(100)); if done.load(Ordering::SeqCst) { return; } }
+                if let Ok((_, Some(w), _)) = read_wallet(&key) { if until(&w) { result = "done"; break; } }
             }
             *polled.lock().unwrap() = Some(result);
             done.store(true, Ordering::SeqCst);

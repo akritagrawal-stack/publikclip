@@ -1,6 +1,6 @@
 # Invariants: stop and delete
 
-Rules for what stops a run and what deletes files. Each rule has an id; its property test carries the id.
+Rules for what stops a run and what deletes files, what a run waits for, and what it makes of its input. Each rule has an id; its property test carries the id.
 
 ## Words
 
@@ -90,5 +90,35 @@ Rules for what stops a run and what deletes files. Each rule has an id; its prop
 - **KEEP-1.** Let the transcription of a session be finished at time t. For every later end of the run (an error, a
   cancel, a kill), the next run of the session starts no speech engine: it aligns the words of `transcript.json`.
   (Not when `PUBLIKCLIP_ASR_MODEL` then names another model.)
+
+- **WAIT-5 (first install).** While the packages install, the page shows the megabytes that arrived of the megabytes
+  announced so far and the name of the package, then that they are being put in place. The fraction is in [0, 1] or −1
+  and never falls, also when a new, larger package is announced. Before the first step of any run the page shows what
+  is loading and the time since the run began, and a step with no fraction shows the time since it last said something
+  new.
+
+## Input
+
+- **INPUT-1 (what was typed).** Let s be the typed text without the spaces around it. s is an address when it begins
+  with `http://` or `https://` (any case), or when it is no file on this computer and is a host name followed by a path,
+  or begins with `www.`; such an address without a scheme is used with `https://`. Every other s is a file path.
+- **INPUT-2 (a video that cannot be read).** A video (a file, or what an address gave) that ffmpeg cannot open, or that
+  has no picture, ends INGEST with "This video file cannot be read", not as a fault of publikclip. A downloaded one is
+  deleted, so Try again downloads it anew; the person's own file is never touched. An error of the disk or of memory
+  stays that error.
+
+## Names
+
+- **NAME-1.** The name of a session is its video's title; else the file's name without folders and extension; else the
+  address without scheme and `www.`. The title is stored in `job.json` as soon as it is known. The id is never shown
+  as the name. The reason of a failed session is shown whole.
+
+## Asking and ending
+
+- **SIGNIN-1.** While the gate waits for a sign-in, let t be the time since that screen (or the last press of Sign in)
+  and p(t) the pause before the balance is asked again: p(t) = 3 s for t < 60 s, 10 s for t < 300 s, else 30 s. After
+  600 s nothing is asked until the person presses the button.
+- **END-1.** Let e be the end of the app, by any way but a kill or a crash. No `curl` that the app started lives after
+  e, and none starts after the end began. (The pipelines: STOP-8.)
 
 The job's row in `db.sqlite3` is bookkeeping and stays after a delete; the app reads only the folders.

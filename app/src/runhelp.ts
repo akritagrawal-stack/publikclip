@@ -23,7 +23,7 @@ export const STAGE_LABELS: Record<string, string> = {
   render: 'RENDER'
 }
 
-export type StopKind = 'credit' | 'signin' | 'busy' | 'network' | 'memory' | 'disk' | 'file' | 'audio' | 'other'
+export type StopKind = 'credit' | 'signin' | 'busy' | 'network' | 'memory' | 'disk' | 'file' | 'link' | 'audio' | 'other'
 
 export interface Stop {
   /** pipeline stage name ("diarize"), or null when the error names none */
@@ -57,6 +57,25 @@ export function explainStop(raw: string, fallbackStage: string | null = null): S
     : ' The finished steps are kept.'
   const base = { stage, detail: raw.trim() }
 
+  // The address is wrong or the site keeps the video: said first, so that "Private video. Sign in
+  // if you..." is not read as this computer's publik sign-in.
+  if (stage === 'ingest' && has(text, 'unsupported url', 'does not point to a downloadable video', 'is not a valid url',
+    'video unavailable', 'private video', 'sign in to confirm', 'members-only', /HTTP Error 4(04|10)\b/)) {
+    return {
+      ...base,
+      kind: 'link',
+      title: `The run stopped${at}: publikclip found no video it can get at that address.`,
+      advice: 'Open the address in your browser and check that a video plays there without signing in. Then paste it again and press CUT IT, or download the video yourself and use CHOOSE FILE.'
+    }
+  }
+  if (has(text, 'this video file cannot be read')) {
+    return {
+      ...base,
+      kind: 'file',
+      title: `The run stopped${at}: this video file cannot be read.`,
+      advice: 'It is damaged, incomplete or not a video. Open it in a video player: if it does not play there, get a good copy. Then choose it with CHOOSE FILE and press CUT IT.'
+    }
+  }
   if (has(text, 'needs more balance', 'balance is too low', 'insufficient', 'out of credit', ' 402', 'payment required')) {
     return {
       ...base,
@@ -80,6 +99,14 @@ export function explainStop(raw: string, fallbackStage: string | null = null): S
       kind: 'network',
       title: `The run stopped${at}: the server that holds a model file refused the download (HTTP ${dl[2]}).`,
       advice: 'This is not a rate limit. Press Try again. If it fails again, check that your network or VPN allows downloads, then send a bug report.' + keep
+    }
+  }
+  if (has(text, 'no server was found at that address')) {
+    return {
+      ...base,
+      kind: 'network',
+      title: `The run stopped${at}: no server was found at that address.`,
+      advice: 'Check that the address is typed right and that this computer is online, then press Try again.'
     }
   }
   if (has(text, 'the connection stopped')) {
@@ -119,7 +146,7 @@ export function explainStop(raw: string, fallbackStage: string | null = null): S
       ...base,
       kind: 'file',
       title: `The run stopped${at}: the video file is not where it was.`,
-      advice: 'Choose the video again with CHOOSE FILE, then press CUT IT.'
+      advice: 'Choose the video again with CHOOSE FILE, or paste the whole web address (https://…), then press CUT IT.'
     }
   }
   if (has(text, 'no audio track')) {
@@ -148,6 +175,20 @@ export function explainStop(raw: string, fallbackStage: string | null = null): S
     advice: 'Press Try again.' + keep +
       ' If it stops at the same step again, send the details below with "Report a problem" on publikhq.com/publikclip.'
   }
+}
+
+/** The reason alone, for a SESSIONS row: "the connection stopped." */
+export function stopReason(stop: Stop): string {
+  return stop.title.replace(/^The run stopped( at [A-Z]+)?:? /, '')
+}
+
+/** A name a person knows a session by (rule NAME-1): the video's title, else the file's name, else the address. */
+export function sessionName(job: { title?: string | null; source?: string | null }): string {
+  if (job.title) return job.title
+  const source = job.source ?? ''
+  if (/^https?:\/\//i.test(source)) return source.replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '')
+  const file = source.split(/[\\/]/).pop() ?? ''
+  return file.replace(/\.[A-Za-z0-9]{2,4}$/, '') || 'Video with no name'
 }
 
 /** The stage that was running when a run stopped: the last one that started and did not finish. */

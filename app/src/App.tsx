@@ -3,8 +3,8 @@ import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { ask, message } from '@tauri-apps/plugin-dialog'
 import { api } from './api'
-import { liveStage, splitStage } from './runhelp'
-import type { JobResults, JobSummary, PipelineEvent, SetupState } from './types'
+import { liveStage, sessionName, splitStage } from './runhelp'
+import type { JobResults, JobSummary, PipelineEvent, SetupState, StageProgress } from './types'
 import Onboarding from './components/Onboarding'
 import Studio from './components/Studio'
 import Review from './components/Review'
@@ -19,7 +19,7 @@ export default function App() {
   const [jobs, setJobs] = useState<JobSummary[]>([])
   const [activeJob, setActiveJob] = useState<string | null>(null)
   const [results, setResults] = useState<JobResults | null>(null)
-  const [stages, setStages] = useState<Record<string, { fraction: number; message: string }>>({})
+  const [stages, setStages] = useState<Record<string, StageProgress>>({})
   const [running, setRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [failedStage, setFailedStage] = useState<string | null>(null)
@@ -85,15 +85,14 @@ export default function App() {
         setResults(null)
         refreshJobs()
       } else if (payload.event === 'progress' && payload.stage) {
-        setStages((prev) => ({
-          ...prev,
-          [payload.stage!]: {
-            fraction: payload.fraction ?? -1,
-            message: payload.message ?? ''
-          }
-        }))
+        setStages((prev) => {
+          const message = payload.message ?? ''
+          const last = prev[payload.stage!]
+          const since = last?.message === message ? last.since : Date.now()
+          return { ...prev, [payload.stage!]: { fraction: payload.fraction ?? -1, message, since } }
+        })
         // After INGEST the video's length is known: the time estimate uses it.
-        if (payload.stage !== 'ingest' && videoSecRef.current == null && activeJobRef.current) {
+        if (payload.stage !== 'ingest' && payload.stage !== 'env' && videoSecRef.current == null && activeJobRef.current) {
           videoSecRef.current = 0
           api
             .jobResults(activeJobRef.current)
@@ -167,7 +166,8 @@ export default function App() {
       // CUT IT on a video whose run did not finish continues that run: the
       // finished steps are reused (blind test: each try redid all the work
       // and added one more identical session row).
-      const unfinished = jobs.find((j) => !j.rendered && j.source === source)
+      // The pipeline writes an address typed without https with it (rule INPUT-1).
+      const unfinished = jobs.find((j) => !j.rendered && (j.source === source || j.source === `https://${source}`))
       if (unfinished) {
         resume(unfinished.id, llm, captions)
         return
@@ -210,7 +210,7 @@ export default function App() {
       const yes = await ask(
         `${working ? 'This stops the run and removes' : 'This removes'} the session, its working files and any ` +
           'finished clips in it. Your original video and the clips you saved to Downloads stay.',
-        { title: `Delete "${job.title ?? job.id}"?`, kind: 'warning', okLabel: 'Delete', cancelLabel: 'Keep' }
+        { title: `Delete "${sessionName(job)}"?`, kind: 'warning', okLabel: 'Delete', cancelLabel: 'Keep' }
       )
       if (!yes) return
       setCancelling(working)

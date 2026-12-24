@@ -6,9 +6,9 @@ import { api, dollars } from '../api'
 import { VIDEO_EXTENSIONS, pickVideo } from '../files'
 import {
   FIRST_RUN_NOTE, PER_MINUTE_NOTE, STAGE_LABELS, STAGE_ORDER, explainStop, fmtElapsed, runTimeLine,
-  videoCostLine, runNeedsMicros, runNeedsLine, holdLine
+  videoCostLine, runNeedsMicros, runNeedsLine, holdLine, sessionName, stopReason
 } from '../runhelp'
-import type { JobSummary, PublikStatus, UpdateNotice } from '../types'
+import type { JobSummary, PublikStatus, StageProgress, UpdateNotice } from '../types'
 import KeyModal from './KeyModal'
 import { balanceLine } from './PublikCard'
 
@@ -26,7 +26,7 @@ interface Props {
   cancelling: boolean
   /** The job the working run belongs to (a resumed job keeps its old status in the list until it ends). */
   activeJob?: string | null
-  stages: Record<string, { fraction: number; message: string }>
+  stages: Record<string, StageProgress>
   error: string | null
   /** the step that was running when the run stopped */
   failedStage: string | null
@@ -302,11 +302,14 @@ export default function Studio({
               >
                 <span className={`led ${running && job.id === activeJob ? 'led-half' : job.rendered ? 'led-on' : job.status === 'failed' ? 'led-err' : 'led-half'}`} />
                 <span className="rail-job-text">
-                  <span className="rail-job-title">{job.title ?? job.id}</span>
+                  <span className="rail-job-title">{sessionName(job)}</span>
                   <span className="rail-job-hint">
                     {jobState(job, running, activeJob ?? null)}
                     {job.started_at ? ` · ${shortWhen(job.started_at)}` : ''}
                   </span>
+                  {!job.rendered && job.status === 'failed' && job.error && !(running && job.id === activeJob) && (
+                    <span className="rail-job-hint">{stopReason(explainStop(job.error))}</span>
+                  )}
                 </span>
               </button>
               <button
@@ -314,7 +317,7 @@ export default function Studio({
                 onClick={() => onDelete(job)}
                 disabled={cancelling}
                 title="Delete this session"
-                aria-label={`Delete ${job.title ?? job.id}`}
+                aria-label={`Delete ${sessionName(job)}`}
               >
                 ✕
               </button>
@@ -471,7 +474,7 @@ export default function Studio({
               <strong>{stop.title}</strong>
               <p>{stop.advice}</p>
               <div className="publik-actions">
-                {stop.kind !== 'file' && stop.kind !== 'audio' && (
+                {stop.kind !== 'file' && stop.kind !== 'link' && stop.kind !== 'audio' && (
                   <button className="btn-primary" onClick={() => onRetry(llm)} disabled={!!brainHint}>
                     Try again
                   </button>
@@ -505,6 +508,24 @@ export default function Studio({
 
         {(running || Object.keys(stages).length > 0) && (
           <section className="deck">
+            {running && startedAt && !STAGE_ORDER.some((s) => stages[s]) && (
+              // Before the first step: the first install, or libraries loading from a slow disk
+              // (rule WAIT-5). Without this row eight rows said "waiting" for many minutes.
+              <div className="deck-row live">
+                <span className="deck-name mono">SET-UP</span>
+                <div className="deck-bar">
+                  <div
+                    className={`deck-fill ${(stages.env?.fraction ?? -1) < 0 ? 'indeterminate' : ''}`}
+                    style={stages.env && stages.env.fraction >= 0 ? { width: `${stages.env.fraction * 100}%` } : undefined}
+                  />
+                </div>
+                <span className="deck-msg">
+                  {stages.env?.message ?? 'Starting publikclip: loading it from disk…'}
+                  {stages.env && stages.env.fraction >= 0 ? ` · ${Math.floor(stages.env.fraction * 100)}%` : ''}
+                  {` · ${fmtElapsed(now - startedAt)}`}
+                </span>
+              </div>
+            )}
             {STAGE_ORDER.filter((s) => stages[s] || running).map((name, i) => {
               const st = stages[name]
               const failed = !running && !!error && name === (failedStage ?? live)
@@ -528,6 +549,7 @@ export default function Studio({
                           ? 'stopped'
                           : (st?.message ?? '')}
                     {moving && st.fraction >= 0 ? ` · ${Math.floor(st.fraction * 100)}%` : ''}
+                    {moving && st.fraction < 0 ? ` · ${fmtElapsed(now - st.since)}` : ''}
                   </span>
                 </div>
               )
