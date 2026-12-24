@@ -11,7 +11,7 @@ name: macos
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/person-faults]
   pull_request:
   workflow_dispatch:
 
