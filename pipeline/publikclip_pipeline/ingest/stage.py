@@ -61,12 +61,15 @@ class IngestStage(Stage):
         heatmap = None
         title = None
         if job.source_type == "url":
-            meta = ytdlp.fetch_meta(job.source, prog)
+            media_path = ctx.job_dir / "media.mp4"
+            try:
+                meta = ytdlp.fetch_meta(job.source, prog)
+                if not media_path.exists():
+                    ytdlp.download(job.source, media_path, prog)
+            except ytdlp.YtDlpError as err:
+                raise StageError(str(err)) from err
             heatmap = meta.heatmap
             title = meta.title
-            media_path = ctx.job_dir / "media.mp4"
-            if not media_path.exists():
-                ytdlp.download(job.source, media_path, prog)
         else:
             media_path = Path(job.source).expanduser().resolve()
             if not media_path.exists():

@@ -82,6 +82,14 @@ export function explainStop(raw: string, fallbackStage: string | null = null): S
       advice: 'This is not a rate limit. Press Try again. If it fails again, check that your network or VPN allows downloads, then send a bug report.' + keep
     }
   }
+  if (has(text, 'the connection stopped')) {
+    return {
+      ...base,
+      kind: 'network',
+      title: `The run stopped${at}: the connection stopped.`,
+      advice: 'Check that this computer is online, then press Try again. What already arrived is kept.' + keep
+    }
+  }
   if (has(text, 'rate limit', 'too many requests', /\b429\b/, /\b403\b/)) {
     return {
       ...base,

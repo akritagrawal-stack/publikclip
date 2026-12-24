@@ -131,7 +131,7 @@ def _download(url: str, dest: Path) -> bool:
     import httpx
 
     try:
-        with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as res:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=config.HTTP_TIMEOUT) as res:
             if res.status_code != 200:
                 return False
             with open(dest, "wb") as fh:

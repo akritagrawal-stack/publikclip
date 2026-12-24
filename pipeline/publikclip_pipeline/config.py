@@ -71,7 +71,9 @@ def ensure_home() -> Path:
 # Hard per-attempt network timeouts (seconds). A blackholed connection must
 # never freeze the pipeline — every subprocess/network call takes one of these.
 HTTP_TIMEOUT = 60.0
-SUBPROCESS_INACTIVITY_TIMEOUT = 120.0  # kill if no output for this long
+SUBPROCESS_INACTIVITY_TIMEOUT = 120.0  # yt-dlp: stop after this long with nothing from the network
+LINK_SILENCE_TIMEOUT = 60.0  # the same, once one of its requests has found the connection dead
+LOCAL_MERGE_TIMEOUT = 3600.0  # yt-dlp joining files on this computer prints nothing meanwhile
 PROBE_TIMEOUT = 60.0
 
 # Ingest

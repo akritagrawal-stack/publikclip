@@ -79,6 +79,14 @@ Rules for what stops a run and what deletes files. Each rule has an id; its prop
 - **WAIT-3.** For each question q that a step of the run asks the internet, let b(q) be the time of the last byte that came.
   If no byte comes in (b(q), b(q) + 5 min], a line on the page ends in an error or in a next try before b(q) + 5 min, and
   the number of tries of q is finite.
+- **WAIT-4 (a video link).** Let a(t) be the last arrival before t: a file of the download has more bytes than at its
+  last report, or a step of reading the link began with no failed request before it. Retry and warning lines are no
+  arrivals. yt-dlp is stopped, with every process it started, when t − a(t) ≥ 60 s and a request found the connection
+  dead since a(t), or when t − a(t) ≥ 120 s in any case. The run then ends "the connection stopped", starts no second
+  try or update by itself, and the .part files stay for Try again. While arrivals are less than 60 s apart, no clock
+  stops it (at 16 KiB a report, that is every download of at least 16 KiB a minute). One request with no byte for 20 s
+  is asked again after 3 s, at most 30 times for a file, so a connection that returns in time is used by itself.
+  While yt-dlp joins files on this computer the limit is 1 h.
 - **KEEP-1.** Let the transcription of a session be finished at time t. For every later end of the run (an error, a
   cancel, a kill), the next run of the session starts no speech engine: it aligns the words of `transcript.json`.
   (Not when `PUBLIKCLIP_ASR_MODEL` then names another model.)

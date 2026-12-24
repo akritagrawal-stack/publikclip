@@ -7,9 +7,9 @@ keeps working — sites change their players constantly and a stale yt-dlp is
 the most common cause of extractor failures. On any yt-dlp failure we run
 `-U` once per process and retry once (withSelfUpdateRetry pattern).
 
-Every invocation gets an inactivity watchdog: if yt-dlp prints nothing for
-SUBPROCESS_INACTIVITY_TIMEOUT seconds it is killed — a blackholed connection
-must never freeze the pipeline (PLAN.md §3).
+Every invocation has a clock on what ARRIVES, not on what yt-dlp prints: a
+dead connection makes it print retry lines for many minutes. See _Silence and
+rule WAIT-4 in docs/INVARIANTS.md.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -35,6 +36,16 @@ ProgressFn = Callable[[float, str], None]  # (fraction 0..1 or -1, message)
 
 class YtDlpError(Exception):
     """yt-dlp process failure with a cleaned, user-facing message."""
+
+
+class ConnectionStopped(YtDlpError):
+    """The network is the story: a newer yt-dlp would not help, Try again does."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The connection stopped: nothing more arrived. Check your internet connection, "
+            "then press Try again. What already arrived is kept."
+        )
 
 
 def _binary_name() -> str:
@@ -59,19 +70,22 @@ def ensure_ytdlp(progress: ProgressFn) -> Path:
     config.ensure_home()
     url = f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{_binary_name()}"
     tmp = path.with_suffix(".download")
-    with httpx.stream("GET", url, follow_redirects=True, timeout=config.HTTP_TIMEOUT) as res:
-        if res.status_code != 200:
-            raise YtDlpError(
-                f"Could not download yt-dlp (HTTP {res.status_code}). Check your connection."
-            )
-        total = int(res.headers.get("content-length", 0))
-        seen = 0
-        with open(tmp, "wb") as fh:
-            for chunk in res.iter_bytes():
-                fh.write(chunk)
-                seen += len(chunk)
-                if total:
-                    progress(min(1.0, seen / total) * 0.15, "Downloading yt-dlp (one-time setup)…")
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=config.HTTP_TIMEOUT) as res:
+            if res.status_code != 200:
+                raise YtDlpError(
+                    f"Could not download yt-dlp (HTTP {res.status_code}). Check your connection."
+                )
+            total = int(res.headers.get("content-length", 0))
+            seen = 0
+            with open(tmp, "wb") as fh:
+                for chunk in res.iter_bytes():
+                    fh.write(chunk)
+                    seen += len(chunk)
+                    if total:
+                        progress(min(1.0, seen / total) * 0.15, "Downloading yt-dlp (one-time setup)…")
+    except httpx.TransportError as err:
+        raise ConnectionStopped() from err
     tmp.chmod(0o755)
     tmp.replace(path)
     return path
@@ -79,9 +93,12 @@ def ensure_ytdlp(progress: ProgressFn) -> Path:
 
 def _clean_error(stderr: str) -> str:
     """Last ERROR: line, with extractor prefixes stripped (clip-forge)."""
-    for line in reversed(stderr.splitlines()):
-        if line.startswith("ERROR:"):
-            return re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^\s:]*:?\s*)?", "", line).strip()
+    lines = stderr.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith("ERROR:"):
+            # After its last download retry yt-dlp puts the reason on the next line.
+            text = lines[i] if lines[i].strip() != "ERROR:" else "ERROR: " + "".join(lines[i + 1 : i + 2])
+            return re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^\s:]*:?\s*)?", "", text).strip()
     return ""
 
 
@@ -96,13 +113,87 @@ def is_auth_error(message: str) -> bool:
     )
 
 
-def _run(
-    bin_path: Path,
-    args: list[str],
-    on_line: Callable[[str], None] | None = None,
-    inactivity_timeout: float = config.SUBPROCESS_INACTIVITY_TIMEOUT,
-) -> str:
-    """Run yt-dlp, streaming stdout lines, killing on output inactivity."""
+# How yt-dlp words a connection that gave nothing. An "HTTP Error nnn" is an answer, not silence.
+_NO_CONNECTION_RE = re.compile(
+    r"timed out|TransportError|Connection (refused|reset|aborted)|RemoteDisconnected|Failed to (resolve|establish)"
+    r"|getaddrinfo|name resolution|unreachable|No route to host|IncompleteRead|more expected|Remote end closed",
+    re.IGNORECASE,
+)
+_PROGRESS_TAG = "PCPROG"
+_PROGRESS_TEMPLATE = (
+    f"download:{_PROGRESS_TAG} %(progress.downloaded_bytes)s %(progress.total_bytes)s "
+    "%(progress.total_bytes_estimate)s %(info.vcodec)s %(progress.filename)s"
+)
+_LOCAL_RE = re.compile(r"^\[(Merger|Fixup\w*|VideoConvertor|VideoRemuxer|Metadata|MoveFiles)\]")
+
+
+def _number(text: str) -> float:
+    try:
+        return float(text)
+    except ValueError:  # "NA"
+        return 0.0
+
+
+class _Silence:
+    """When did yt-dlp last get something from the network (rule WAIT-4)?
+
+    Something arrived: a file has more bytes than at its last report, or a step of
+    reading the link began with no failed request before it. Retry and warning
+    lines are not arrivals."""
+
+    def __init__(self) -> None:
+        self.since = time.monotonic()
+        self.failing = False  # a request found nothing since the last arrival
+        self.local = False  # joining and fixing files: no network in use
+        self._failed_step = False
+        self._bytes: dict[str, float] = {}
+
+    def _arrived(self) -> None:
+        self.since = time.monotonic()
+        self.failing = False
+
+    def read(self, line: str) -> None:
+        if line.startswith(_PROGRESS_TAG):
+            self.local = False
+            done, _, _, _, name = line.split(" ", 5)[1:]
+            if _number(done) > self._bytes.get(name, 0):
+                self._arrived()
+            self._bytes[name] = _number(done)
+        elif line.startswith("{"):  # the answer of -J: its texts are not reports
+            self._arrived()
+        elif line.startswith(("WARNING:", "ERROR:")) or "Got error" in line:
+            if "HTTP Error" not in line and _NO_CONNECTION_RE.search(line):
+                self.failing = self._failed_step = True
+        elif _LOCAL_RE.match(line):
+            self.local = True
+        elif line.startswith("[") and not line.startswith("[download]"):
+            # A step of reading the link. The download itself reports in bytes.
+            if not self._failed_step:
+                self._arrived()
+            self._failed_step = False
+
+    def too_long(self) -> bool:
+        if self.local:
+            limit = config.LOCAL_MERGE_TIMEOUT
+        else:
+            limit = config.LINK_SILENCE_TIMEOUT if self.failing else config.SUBPROCESS_INACTIVITY_TIMEOUT
+        return time.monotonic() - self.since >= limit
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """The standalone yt-dlp is a launcher with the real program as its child."""
+    if platform.system() == "Windows":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    else:
+        proc.terminate()  # the launcher hands this on; a kill would leave the child
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _run(bin_path: Path, args: list[str], on_line: Callable[[str, _Silence], None] | None = None) -> str:
+    """Run yt-dlp, streaming its lines, and stop it when nothing arrives for too long."""
     proc = subprocess.Popen(
         [str(bin_path), *args],
         stdout=subprocess.PIPE,
@@ -112,43 +203,41 @@ def _run(
     )
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
-    activity = threading.Event()
-    done = threading.Event()
+    silence = _Silence()
+    lock = threading.Lock()
+    stalled = False
 
-    def _pump(stream, sink: list[str], line_cb: Callable[[str], None] | None) -> None:
+    def _pump(stream, sink: list[str]) -> None:
         for line in stream:
             sink.append(line)
-            activity.set()
-            if line_cb:
-                line_cb(line.rstrip("\n"))
+            with lock:
+                silence.read(line)
+                if on_line:
+                    on_line(line.rstrip("\n"), silence)
 
     threads = [
-        threading.Thread(target=_pump, args=(proc.stdout, stdout_parts, on_line), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, stderr_parts, None), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stdout, stdout_parts), daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr, stderr_parts), daemon=True),
     ]
     for t in threads:
         t.start()
-
-    def _watchdog() -> None:
-        while not done.is_set():
-            activity.clear()
-            if done.wait(inactivity_timeout):
-                return
-            if not activity.is_set():
-                proc.kill()
-                return
-
-    watchdog = threading.Thread(target=_watchdog, daemon=True)
-    watchdog.start()
-    code = proc.wait()
-    done.set()
+    while True:
+        try:
+            code = proc.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            if silence.too_long():
+                stalled = True
+                _kill_tree(proc)
     for t in threads:
         t.join(timeout=5)
+    if stalled:
+        raise ConnectionStopped()
     if code != 0:
         stderr = "".join(stderr_parts)[-65536:]
         msg = _clean_error(stderr) or f"yt-dlp exited with code {code}"
-        if code in (-9, -15) and not _clean_error(stderr):
-            msg = "yt-dlp stalled (no output for a while) and was stopped. Check your connection and retry."
+        if "HTTP Error" not in msg and (silence.failing or _NO_CONNECTION_RE.search(msg)):
+            raise ConnectionStopped()
         raise YtDlpError(msg)
     return "".join(stdout_parts)
 
@@ -160,6 +249,8 @@ def _with_self_update_retry(bin_path: Path, progress: ProgressFn, fn: Callable[[
     global _self_updated_this_run
     try:
         return fn()
+    except ConnectionStopped:
+        raise  # a second try of the same silence only doubles the wait
     except YtDlpError as original:
         if _self_updated_this_run:
             raise
@@ -199,14 +290,26 @@ def _pick_playlist_entry(data: dict) -> dict:
     return merged
 
 
+# One request with no byte for 20 s is given up and asked again, 3 s later; WAIT-4 ends the whole.
+_NETWORK_ARGS = ["--socket-timeout", "20", "--retry-sleep", "3", "--retry-sleep", "fragment:3"]
+_RETRYING = "The connection stopped. Trying again…"
+
+
 def fetch_meta(url: str, progress: ProgressFn) -> UrlMeta:
     bin_path = ensure_ytdlp(progress)
+    progress(-1, "Reading the link…")
+
+    def _on_line(line: str, silence: _Silence) -> None:
+        if silence.failing:
+            progress(-1, _RETRYING)
 
     def _go() -> str:
-        return _run(bin_path, ["-J", "--no-playlist", "--no-warnings", url])
+        # --no-quiet: the step and retry lines are what the silence clock reads.
+        args = ["-J", "--no-quiet", "--no-playlist", *_NETWORK_ARGS, url]
+        return _run(bin_path, args, on_line=_on_line)
 
     out = _with_self_update_retry(bin_path, progress, _go)
-    data = json.loads(out)
+    data = json.loads(next(line for line in reversed(out.splitlines()) if line.startswith("{")))
     if data.get("_type") == "playlist":
         data = _pick_playlist_entry(data)
     if not data.get("duration") or data["duration"] <= 0:
@@ -239,9 +342,6 @@ DOWNLOAD_FORMAT = (
     f"/b[height<={config.MAX_HEIGHT}][ext=mp4]/b"
 )
 
-_PCT_RE = re.compile(r"\[download\]\s+([\d.]+)%")
-
-
 def download(url: str, out_path: Path, progress: ProgressFn) -> None:
     bin_path = ensure_ytdlp(progress)
     # The ffmpeg publikclip resolved, not whatever a login shell's PATH holds:
@@ -253,20 +353,39 @@ def download(url: str, out_path: Path, progress: ProgressFn) -> None:
         "-f", DOWNLOAD_FORMAT,
         "--merge-output-format", "mp4",
         "--no-playlist",
-        "--no-warnings",
         "--newline",
-        "--socket-timeout", "30",
+        *_NETWORK_ARGS,
+        # A .part file is continued at each retry and at Try again.
+        "--retries", "30",
+        "--fragment-retries", "30",
+        "--abort-on-unavailable-fragments",  # never a video with holes
+        # Small reads, so a slow connection still reports bytes; one report a second.
+        "--buffer-size", "16K",
+        "--no-resize-buffer",
+        "--progress-delta", "1",
+        "--progress-template", _PROGRESS_TEMPLATE,
     ]
     if ffmpeg:
         args += ["--ffmpeg-location", ffmpeg]
     args += ["-o", str(out_path), url]
 
-    def _on_line(line: str) -> None:
-        m = _PCT_RE.search(line)
-        if m:
-            # Map download to 0.15..0.95 of ingest (after binary setup).
-            progress(0.15 + (float(m.group(1)) / 100) * 0.8, "Downloading video…")
-        elif "[Merger]" in line:
+    # Ingest runs 0.15..0.95 for the download. A second file (the sound) never moves the bar back.
+    shown = [0.15, "Downloading video…"]
+
+    def _on_line(line: str, silence: _Silence) -> None:
+        if line.startswith(_PROGRESS_TAG):
+            done, total, estimate, vcodec, _ = line.split(" ", 5)[1:]
+            size = _number(total) or _number(estimate)
+            what = "sound" if vcodec == "none" else "video"
+            amount = f"{_number(done) / 1e6:.1f}"
+            if size:
+                shown[0] = max(shown[0], 0.15 + min(1.0, _number(done) / size) * 0.8)
+                amount += f" of {size / 1e6:.1f}"
+            shown[1] = f"Downloading {what}… {amount} MB"
+            progress(shown[0], shown[1])
+        elif silence.failing:
+            progress(shown[0], _RETRYING)
+        elif line.startswith("[Merger]"):
             progress(0.96, "Merging streams…")
 
     def _go() -> str:
